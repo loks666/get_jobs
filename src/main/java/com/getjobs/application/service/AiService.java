@@ -46,11 +46,7 @@ public class AiService {
                 ? buildResponsesEndpoint(baseUrl)
                 : buildChatCompletionsEndpoint(baseUrl);
 
-        int timeoutInSeconds = 60;
-
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(timeoutInSeconds))
-                .build();
+        HttpClient client = createClient(endpoint);
 
         // 构建 JSON 请求体
         JSONObject requestData = new JSONObject();
@@ -152,6 +148,15 @@ public class AiService {
         return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
     }
 
+    private HttpClient createClient(String endpoint) {
+        var builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(60));
+        // Some OpenAI-compatible gateways do not handle cleartext HTTP/2 upgrades.
+        if ("http".equalsIgnoreCase(URI.create(endpoint).getScheme())) {
+            builder.version(HttpClient.Version.HTTP_1_1);
+        }
+        return builder.build();
+    }
+
     /**
      * 根据配置构造 chat/completions 端点，避免重复拼接 /v1
      */
@@ -200,10 +205,7 @@ public class AiService {
      * 使用 Responses API 发送一次请求（用于自动降级/重试）
      */
     private String sendRequestViaResponses(String content, String apiKey, String model, String endpoint) {
-        int timeoutInSeconds = 60;
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(timeoutInSeconds))
-                .build();
+        HttpClient client = createClient(endpoint);
 
         JSONObject requestData = new JSONObject();
         requestData.put("model", model);
