@@ -1077,22 +1077,7 @@ public class Boss {
                     return false;
                 }
             }
-            BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat,
-                    Boolean.TRUE.equals(config.getAllowRepeatChat()), shouldStopCallback, 20_000);
-            if (chat == null) return false;
-            detailPage = chat.page();
-            repeatChat = chat.repeat();
-            // 重复沟通状态由岗位按钮决定，通知框本身不代表旧会话。
-            if (repeatChat && repeatMessage == null) {
-                repeatMessage = config.randomRepeatChatMessage();
-                if (repeatMessage == null) {
-                    log.info("重复沟通消息列表为空，跳过岗位：{}", job.getJobName());
-                    return false;
-                }
-            }
-            Locator inputLocator = chat.input();
-
-            // 5. AI智能生成打招呼语
+            // 5. AI智能生成打招呼语。必须在点击沟通按钮之前判定：点击本身就会向 Boss 发出消息。
             String aiMessage = null;
             if (!repeatChat && Boolean.TRUE.equals(config.getEnableAI())) {
                 String jd = job.getJobInfo();
@@ -1110,6 +1095,21 @@ public class Boss {
                     aiMessage = decision.message();
                 }
             }
+
+            BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat,
+                    Boolean.TRUE.equals(config.getAllowRepeatChat()), shouldStopCallback, 20_000);
+            if (chat == null) return false;
+            detailPage = chat.page();
+            repeatChat = chat.repeat();
+            // 重复沟通状态由岗位按钮决定，通知框本身不代表旧会话。
+            if (repeatChat && repeatMessage == null) {
+                repeatMessage = config.randomRepeatChatMessage();
+                if (repeatMessage == null) {
+                    log.info("重复沟通消息列表为空，跳过岗位：{}", job.getJobName());
+                    return false;
+                }
+            }
+            Locator inputLocator = chat.input();
             String message = repeatChat ? repeatMessage : (isValidString(aiMessage) ? aiMessage : config.getSayHi());
 
             // 6. 输入打招呼语
