@@ -146,7 +146,7 @@ export default function BossPage() {
   }, [showResumePreview])
 
   useEffect(() => {
-    fetchAllData()
+    Promise.all([fetchAllData(), fetchDeliveryStatus()]).then(() => setLoading(false))
 
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
@@ -198,6 +198,18 @@ export default function BossPage() {
       client.close()
     }
   }, [])
+
+  const fetchDeliveryStatus = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store' })
+      if (response.ok) {
+        const data = await response.json()
+        setIsDelivering(data.isRunning === true)
+      }
+    } catch (error) {
+      console.error('Failed to fetch Boss delivery status:', error)
+    }
+  }
 
   const fetchAllData = async () => {
     try {
@@ -388,8 +400,6 @@ export default function BossPage() {
       }
     } catch (error) {
       console.error('Failed to fetch data:', error)
-    } finally {
-      setLoading(false)
     }
   }
 
@@ -592,7 +602,7 @@ export default function BossPage() {
         console.warn('启动失败：', data.message)
         setSaveResult({ success: false, title: '启动失败', message: data.message || '启动投递失败，请查看后端日志' })
         setShowSaveDialog(true)
-        setIsDelivering(false)
+        setIsDelivering(data.status === 'running')
       }
     } catch (error) {
       console.error('Failed to start delivery:', error)
@@ -664,17 +674,17 @@ export default function BossPage() {
         accentBgClass="bg-teal-500"
         actions={
           <div className="flex items-center gap-2">
-            {checkingLogin ? (
+            {isDelivering ? (
+              <Button onClick={handleStopDelivery} size="sm" className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                <BiStop className="mr-1" /> 停止投递
+              </Button>
+            ) : checkingLogin ? (
               <Button size="sm" disabled className="rounded-full bg-gray-300 text-gray-600 cursor-not-allowed px-4 shadow">
                 <BiPlay className="mr-1" /> 检查登录中...
               </Button>
             ) : !isLoggedIn ? (
               <Button size="sm" disabled className="rounded-full bg-gray-300 text-gray-600 cursor-not-allowed px-4 shadow">
                 <BiPlay className="mr-1" /> 请先登录Boss
-              </Button>
-            ) : isDelivering ? (
-              <Button onClick={handleStopDelivery} size="sm" className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-                <BiStop className="mr-1" /> 停止投递
               </Button>
             ) : (
               <Button onClick={handleStartDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
