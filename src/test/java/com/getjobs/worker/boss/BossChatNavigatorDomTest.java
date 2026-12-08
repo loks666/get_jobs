@@ -117,16 +117,33 @@ class BossChatNavigatorDomTest {
         }
     }
 
-    @Test void stopsLookingForModalAfterOneSecond() {
+    @Test void stopsLookingForModalAfterConfirmationWindow() {
         page.setContent("""
                 <button id="start" onclick="setTimeout(()=>{document.querySelector('#mount').innerHTML=
                 '<div class=greet-boss-dialog><div class=greet-boss-footer><a class=sure-btn onclick=window.confirmClicked=true>继续沟通</a></div></div>'},1400)">立即沟通</button>
                 <div id="mount"></div>
                 """);
-        try (var navigator = new BossChatNavigator(page)) {
+        try (var navigator = new BossChatNavigator(page, 1_000L)) {
             assertNull(navigator.open(page.locator("#start"), false, true, null, 2_100));
             assertEquals(1, page.locator(".greet-boss-dialog").count());
             assertNotEquals(true, page.evaluate("() => window.confirmClicked === true"));
+        }
+    }
+
+    @Test void clicksModalDetectedNearEndOfDetectionWindow() {
+        context.route("http://getjobs.test/delayed-chat", route -> route.fulfill(new Route.FulfillOptions()
+                .setContentType("text/html; charset=utf-8")
+                .setBody("<textarea class='input-area' id='delayed-input'></textarea>")));
+        page.setContent("""
+                <button id="start" onclick="setTimeout(()=>{document.querySelector('#mount').innerHTML=
+                '<div class=greet-boss-dialog><div class=greet-boss-footer><a class=sure-btn href=http://getjobs.test/delayed-chat>继续沟通</a></div></div>'},900)">立即沟通</button>
+                <div id="mount"></div>
+                """);
+        try (var navigator = new BossChatNavigator(page, 1_000L)) {
+            var chat = navigator.open(page.locator("#start"), false, true, null, 5_000);
+            assertNotNull(chat);
+            assertEquals("http://getjobs.test/delayed-chat", chat.page().url());
+            assertEquals("delayed-input", chat.input().getAttribute("id"));
         }
     }
 
@@ -135,7 +152,7 @@ class BossChatNavigatorDomTest {
                 .setContentType("text/html")
                 .setBody("<div id='mount'></div><script>setTimeout(()=>{document.querySelector('#mount').innerHTML=\"<textarea class='input-area'></textarea>\"},1400)</script>")));
         page.setContent("<button id='start' onclick=\"location.href='http://getjobs.test/slow-chat'\">继续沟通</button>");
-        try (var navigator = new BossChatNavigator(page)) {
+        try (var navigator = new BossChatNavigator(page, 1_000L)) {
             assertNotNull(navigator.open(page.locator("#start"), true, true, null, 3_000));
         }
     }

@@ -22,14 +22,26 @@ final class BossChatNavigator implements AutoCloseable {
     static final String CONFIRM_CONTAINER =
             "xpath=ancestor::*[not(self::body or self::html) and .//*[normalize-space(.)='继续沟通']][1]";
 
+    // 弹框检测窗口（毫秒）：点击沟通按钮后在该窗口内检测“已向BOSS发送消息”等确认框。
+    // 1 秒在 ARM / 慢网或开启 slowMo 时容易漏检或压榨点击超时，适当放宽到 3 秒。
+    static final long CONFIRMATION_DETECT_WINDOW_MS = 3_000L;
+    // 检测到确认框后，点击【继续沟通】自身的超时（毫秒），独立于检测窗口剩余时间。
+    static final long CONFIRMATION_CLICK_TIMEOUT_MS = 3_000L;
+
     record Chat(Page page, Locator input, boolean repeat) {}
 
     private final Page origin;
+    private final long confirmationWindowMs;
     private final List<Page> popups = new ArrayList<>();
     private final Consumer<Page> popupListener = popups::add;
 
     BossChatNavigator(Page origin) {
+        this(origin, CONFIRMATION_DETECT_WINDOW_MS);
+    }
+
+    BossChatNavigator(Page origin, long confirmationWindowMs) {
         this.origin = origin;
+        this.confirmationWindowMs = Math.max(0L, confirmationWindowMs);
         origin.onPopup(popupListener);
     }
 
@@ -43,8 +55,8 @@ final class BossChatNavigator implements AutoCloseable {
         } catch (PlaywrightException navigationError) {
             log.debug("点击岗位按钮时发生页面切换，继续检查聊天入口：{}", navigationError.getMessage());
         }
-        // 弹框只在点击后的1秒内检测；聊天页面加载仍使用独立的总超时。
-        long confirmationDeadline = Math.min(deadline, System.nanoTime() + 1_000_000_000L);
+        // 弹框只在点击后的检测窗口内查找；聊天页面加载及确认按钮点击受总超时约束。
+        long confirmationDeadline = Math.min(deadline, System.nanoTime() + confirmationWindowMs * 1_000_000L);
         Page confirmationPage = null;
         String confirmationUrl = null;
         boolean confirmed = false;
@@ -60,17 +72,25 @@ final class BossChatNavigator implements AutoCloseable {
                     if (confirmation != null) {
                         // “已向BOSS发送消息”也是首次打招呼的结果通知，不能据此改成旧会话。
                         if (!confirmed) {
+                            long remainingTotalMs = (deadline - System.nanoTime()) / 1_000_000L;
+                            if (remainingTotalMs <= 0) return null;
+                            long clickTimeoutMs = Math.min(remainingTotalMs, CONFIRMATION_CLICK_TIMEOUT_MS);
                             confirmationPage = candidate;
                             confirmationUrl = candidate.url();
                             // 每次只点击一次；弹框仍在或跳转未完成时继续等待，不能发送。
                             confirmed = true;
-                            long remainingMs = (confirmationDeadline - System.nanoTime()) / 1_000_000L;
-                            if (remainingMs <= 0) continue;
                             try {
-                                confirmation.click(new Locator.ClickOptions().setTimeout(remainingMs));
+                                confirmation.click(new Locator.ClickOptions().setTimeout(clickTimeoutMs));
                             } catch (PlaywrightException clickError) {
-                                log.warn("弹框确认未在1秒检测窗口内完成，跳过当前岗位");
-                                return null;
+                                boolean navigated = candidate.isClosed()
+                                        || !confirmationUrl.equals(safeUrl(candidate))
+                                        || popups.stream().anyMatch(p -> !p.isClosed() && p != candidate);
+                                if (navigated) {
+                                    log.debug("点击确认框时已触发页面切换，继续等待聊天页：{}", clickError.getMessage());
+                                } else {
+                                    log.warn("弹框确认点击失败（超时={}ms），跳过当前岗位：{}", clickTimeoutMs, clickError.getMessage());
+                                    return null;
+                                }
                             }
                             log.info("已点击已沟通确认框内的【继续沟通】，等待聊天页跳转");
                         }
@@ -114,17 +134,32 @@ final class BossChatNavigator implements AutoCloseable {
         return null;
     }
 
+    private String safeUrl(Page page) {
+        try {
+            return page.url();
+        } catch (PlaywrightException ignored) {
+            return null;
+        }
+    }
+
     @Override
     public void close() {
-        origin.offPopup(popupListener);
+        try {
+            origin.offPopup(popupListener);
+        } catch (PlaywrightException error) {
+            log.debug("移除弹窗监听器失败：{}", error.getMessage());
+        }
         // 只清理由当前岗位点击产生的新窗口，不影响其他招聘平台标签页。
         for (Page popup : popups) closePage(popup);
         closePage(origin);
     }
 
     private void closePage(Page page) {
+        if (page == null) return;
         try {
-            if (!page.isClosed()) page.close();
+            if (!page.isClosed()) {
+                page.close(new Page.CloseOptions().setRunBeforeUnload(false));
+            }
         } catch (PlaywrightException error) {
             log.debug("关闭本轮聊天页失败：{}", error.getMessage());
         }

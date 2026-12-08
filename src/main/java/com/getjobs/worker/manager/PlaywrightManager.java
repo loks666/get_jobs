@@ -224,41 +224,90 @@ public class PlaywrightManager {
         return true;
     }
 
+    // Chromium 142+ 本地网络 / 回环访问权限（"Access other apps and services on this device"）。
+    // 网页探测 127.0.0.1 时会触发原生权限气泡，阻塞 page.close() 并锁死 Playwright 线程；
+    // 通过持久化 profile Preferences 默认设为拒绝（2 = BLOCK），不覆盖 Patchright 的 --disable-features。
+    private static final List<String> LOCAL_NETWORK_CONTENT_SETTING_KEYS = List.of(
+            "local_network_access",
+            "local_network",
+            "loopback_network"
+    );
+    private static final int CONTENT_SETTING_BLOCK = 2;
+
     /**
-     * 把持久化 profile 里的"上次崩溃退出"标记改回正常。
-     * <p>
-     * 应用被强制停止（IDEA 的停止按钮、kill、崩溃）后，Chrome 下次启动会弹
-     * "要恢复页面吗？"模态框。这个框会挂起所有 CDP 页面操作 —— 表现为 navigate
-     * 永远不返回而且连超时都不触发，整个初始化线程焊死。
-     * 除了命令行标志，这里再把 Preferences 里的退出状态直接改掉。
+     * 启动前清理持久化 profile 的 Preferences：
+     * 1) 把“上次崩溃退出”标记改回正常，避免弹出“要恢复页面吗？”模态框挂起 CDP；
+     * 2) 禁止网页访问本地/回环网络权限，避免 Chromium 142+ 弹出原生权限气泡阻塞 page.close()。
      */
     private void sanitizeProfileExitState() {
-        Path preferences = USER_DATA_DIR.resolve("Default").resolve("Preferences");
-        if (!Files.isRegularFile(preferences)) {
-            return;
-        }
+        sanitizeProfilePreferences(USER_DATA_DIR);
+    }
+
+    static void sanitizeProfilePreferences(Path userDataDir) {
+        Path defaultDir = userDataDir.resolve("Default");
+        Path preferences = defaultDir.resolve("Preferences");
         try {
             ObjectMapper mapper = new ObjectMapper();
-            JsonNode root = mapper.readTree(preferences.toFile());
-            if (!(root instanceof ObjectNode rootNode)) {
-                return;
+            ObjectNode rootNode;
+            if (Files.isRegularFile(preferences)) {
+                JsonNode root = mapper.readTree(preferences.toFile());
+                if (!(root instanceof ObjectNode existingRoot)) {
+                    return;
+                }
+                rootNode = existingRoot;
+            } else {
+                Files.createDirectories(defaultDir);
+                rootNode = mapper.createObjectNode();
             }
-            JsonNode profile = rootNode.get("profile");
-            if (!(profile instanceof ObjectNode profileNode)) {
-                return;
+
+            ObjectNode profileNode = getOrCreateObject(rootNode, "profile");
+            boolean changed = false;
+
+            // 1. 清除崩溃退出标记
+            if (profileNode.has("exit_type") || profileNode.has("exited_cleanly")) {
+                String exitType = profileNode.path("exit_type").asText("");
+                boolean exitedCleanly = profileNode.path("exited_cleanly").asBoolean(true);
+                if (!"Normal".equals(exitType) || !exitedCleanly) {
+                    profileNode.put("exit_type", "Normal");
+                    profileNode.put("exited_cleanly", true);
+                    changed = true;
+                    log.info("已清除浏览器 profile 的崩溃退出标记（原 exit_type={}），避免弹出\"要恢复页面吗？\"", exitType);
+                }
             }
-            String exitType = profileNode.path("exit_type").asText("");
-            boolean exitedCleanly = profileNode.path("exited_cleanly").asBoolean(true);
-            if ("Normal".equals(exitType) && exitedCleanly) {
-                return;
+
+            // 2. 默认拒绝本地网络 / 回环网络访问权限，抑制 Chromium 142+ 原生权限气泡
+            ObjectNode contentSettings = getOrCreateObject(profileNode, "content_settings");
+            ObjectNode exceptions = getOrCreateObject(contentSettings, "exceptions");
+            boolean lnaUpdated = false;
+            for (String key : LOCAL_NETWORK_CONTENT_SETTING_KEYS) {
+                ObjectNode settingMap = getOrCreateObject(exceptions, key);
+                JsonNode wildcard = settingMap.get("*,*");
+                if (!(wildcard instanceof ObjectNode wildcardNode)
+                        || wildcardNode.path("setting").asInt(-1) != CONTENT_SETTING_BLOCK) {
+                    ObjectNode rule = (wildcard instanceof ObjectNode existing) ? existing : settingMap.putObject("*,*");
+                    rule.put("setting", CONTENT_SETTING_BLOCK);
+                    lnaUpdated = true;
+                    changed = true;
+                }
             }
-            profileNode.put("exit_type", "Normal");
-            profileNode.put("exited_cleanly", true);
-            mapper.writeValue(preferences.toFile(), rootNode);
-            log.info("已清除浏览器 profile 的崩溃退出标记（原 exit_type={}），避免弹出\"要恢复页面吗？\"", exitType);
+
+            if (changed) {
+                mapper.writeValue(preferences.toFile(), rootNode);
+                if (lnaUpdated) {
+                    log.info("已在浏览器 profile Preferences 中配置禁止本地/回环网络访问权限，避免弹出原生权限提示框");
+                }
+            }
         } catch (Exception e) {
-            log.warn("清理 profile 退出状态失败（不影响启动）: {}", e.getMessage());
+            log.warn("清理 profile Preferences 失败（不影响启动）: {}", e.getMessage());
         }
+    }
+
+    private static ObjectNode getOrCreateObject(ObjectNode parent, String field) {
+        JsonNode existing = parent.get(field);
+        if (existing instanceof ObjectNode objectNode) {
+            return objectNode;
+        }
+        return parent.putObject(field);
     }
 
     /** Playwright 线程上是否有前台任务在跑（投递、初始化等） */
