@@ -59,6 +59,7 @@ final class BossChatNavigator implements AutoCloseable {
     }
 
     Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
+        Objects.requireNonNull(button, "button");
         if (shouldStop(stop)) return null;
         if (repeat && !allowRepeat) return null;
         if (timeoutMs <= 0L) return null;
@@ -170,10 +171,16 @@ final class BossChatNavigator implements AutoCloseable {
             boolean confirmed,
             boolean repeat,
             String entryUrl) {
-        if (confirmed && candidate == confirmationPage && Objects.equals(confirmationUrl, candidate.url())) {
+        boolean checkConfirmation = confirmed && candidate == confirmationPage;
+        boolean checkRepeatOrigin = repeat && candidate == origin;
+        if (!checkConfirmation && !checkRepeatOrigin) {
+            return false;
+        }
+        String currentUrl = candidate.url();
+        if (checkConfirmation && Objects.equals(confirmationUrl, currentUrl)) {
             return true;
         }
-        return repeat && candidate == origin && Objects.equals(entryUrl, candidate.url());
+        return checkRepeatOrigin && Objects.equals(entryUrl, currentUrl);
     }
 
     private Locator findReadyChatInput(Page candidate) {

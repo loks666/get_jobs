@@ -434,7 +434,21 @@ class BossChatNavigatorTest {
     }
 
     @Test
-    void rejectsNullOriginAndNullNanoClock() {
+    void returnsNullWithoutClickingWhenTimeoutIsNonPositive() {
+        Page origin = mock(Page.class);
+        Locator jobBtn = mock(Locator.class);
+        AtomicLong fakeNanos = new AtomicLong(0L);
+
+        try (BossChatNavigator navigator = new BossChatNavigator(origin, 1_000L, fakeNanos::get)) {
+            assertNull(navigator.open(jobBtn, false, true, null, 0L));
+            assertNull(navigator.open(jobBtn, false, true, null, -500L));
+        }
+        verify(jobBtn, never()).click(any(Locator.ClickOptions.class));
+        verify(origin, never()).waitForTimeout(anyDouble());
+    }
+
+    @Test
+    void rejectsNullOriginNanoClockAndButton() {
         NullPointerException originError = assertThrows(NullPointerException.class,
                 () -> new BossChatNavigator(null));
         assertEquals("origin", originError.getMessage());
@@ -443,5 +457,11 @@ class BossChatNavigatorTest {
         NullPointerException clockError = assertThrows(NullPointerException.class,
                 () -> new BossChatNavigator(origin, 1_000L, null));
         assertEquals("nanoClock", clockError.getMessage());
+
+        try (BossChatNavigator navigator = new BossChatNavigator(origin)) {
+            NullPointerException buttonError = assertThrows(NullPointerException.class,
+                    () -> navigator.open(null, false, true, null, 1_000L));
+            assertEquals("button", buttonError.getMessage());
+        }
     }
 }

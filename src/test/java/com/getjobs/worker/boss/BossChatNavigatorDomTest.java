@@ -134,9 +134,16 @@ class BossChatNavigatorDomTest {
         context.route("http://getjobs.test/delayed-chat", route -> route.fulfill(new Route.FulfillOptions()
                 .setContentType("text/html; charset=utf-8")
                 .setBody("<textarea class='input-area' id='delayed-input'></textarea>")));
+        // Modal appears at 700ms inside a 1000ms detection window (safe margin over 100ms poll interval),
+        // while a temporary overlay blocks pointer hits for 450ms (past the 1000ms detection window)
+        // so the test proves confirmation click timeout is decoupled from the remaining detection window.
         page.setContent("""
-                <button id="start" onclick="setTimeout(()=>{document.querySelector('#mount').innerHTML=
-                '<div class=greet-boss-dialog><div class=greet-boss-footer><a class=sure-btn href=http://getjobs.test/delayed-chat>继续沟通</a></div></div>'},900)">立即沟通</button>
+                <button id="start" onclick="setTimeout(()=>{
+                  document.querySelector('#mount').innerHTML=
+                    '<div id=click-blocker style=&quot;position:fixed;inset:0;z-index:9999&quot;></div>'
+                    + '<div class=greet-boss-dialog><div class=greet-boss-footer><a class=sure-btn href=http://getjobs.test/delayed-chat>继续沟通</a></div></div>';
+                  setTimeout(()=>{const b=document.querySelector('#click-blocker');if(b)b.remove();},450);
+                },700)">立即沟通</button>
                 <div id="mount"></div>
                 """);
         try (var navigator = new BossChatNavigator(page, 1_000L)) {
