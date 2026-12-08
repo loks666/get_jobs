@@ -7,7 +7,10 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** 岗位详情 → 已沟通确认框 → 聊天页。不在此处输入或发送消息。 */
@@ -32,99 +35,177 @@ final class BossChatNavigator implements AutoCloseable {
 
     private final Page origin;
     private final long confirmationWindowMs;
+    private final LongSupplier nanoClock;
     private final List<Page> popups = new ArrayList<>();
-    private final Consumer<Page> popupListener = popups::add;
+    private final Consumer<Page> popupListener = popup -> {
+        if (popup != null) {
+            popups.add(popup);
+        }
+    };
 
     BossChatNavigator(Page origin) {
-        this(origin, CONFIRMATION_DETECT_WINDOW_MS);
+        this(origin, CONFIRMATION_DETECT_WINDOW_MS, System::nanoTime);
     }
 
     BossChatNavigator(Page origin, long confirmationWindowMs) {
-        this.origin = origin;
+        this(origin, confirmationWindowMs, System::nanoTime);
+    }
+
+    BossChatNavigator(Page origin, long confirmationWindowMs, LongSupplier nanoClock) {
+        this.origin = Objects.requireNonNull(origin, "origin");
         this.confirmationWindowMs = Math.max(0L, confirmationWindowMs);
+        this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
         origin.onPopup(popupListener);
     }
 
     Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
-        if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
+        if (shouldStop(stop)) return null;
         if (repeat && !allowRepeat) return null;
-        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
-        String entryUrl = origin.url();
+        if (timeoutMs <= 0L) return null;
+
+        long openStartNanos = nanoClock.getAsLong();
+        long totalTimeoutNanos = toNanosSaturated(timeoutMs);
+        String entryUrl = safeUrl(origin);
         try {
-            button.click(new Locator.ClickOptions().setTimeout(Math.min(timeoutMs, 5_000)));
+            button.click(new Locator.ClickOptions().setTimeout(Math.min(timeoutMs, 5_000L)));
         } catch (PlaywrightException navigationError) {
             log.debug("点击岗位按钮时发生页面切换，继续检查聊天入口：{}", navigationError.getMessage());
         }
+
         // 弹框只在点击后的检测窗口内查找；聊天页面加载及确认按钮点击受总超时约束。
-        long confirmationDeadline = Math.min(deadline, System.nanoTime() + confirmationWindowMs * 1_000_000L);
+        long detectStartNanos = nanoClock.getAsLong();
+        long confirmationWindowNanos = toNanosSaturated(confirmationWindowMs);
         Page confirmationPage = null;
         String confirmationUrl = null;
         boolean confirmed = false;
-        while (System.nanoTime() < deadline) {
-            if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
-            List<Page> candidates = new ArrayList<>(popups);
-            if (candidates.stream().allMatch(Page::isClosed)) candidates.add(origin);
-            for (Page candidate : candidates) {
+
+        while (remainingNanos(openStartNanos, totalTimeoutNanos) > 0L) {
+            if (shouldStop(stop)) return null;
+            for (Page candidate : candidatePages()) {
                 if (candidate.isClosed()) continue;
                 try {
-                    Locator confirmation = !confirmed && System.nanoTime() < confirmationDeadline
-                            ? findConfirmation(candidate) : null;
-                    if (confirmation != null) {
-                        // “已向BOSS发送消息”也是首次打招呼的结果通知，不能据此改成旧会话。
-                        if (!confirmed) {
-                            long remainingTotalMs = (deadline - System.nanoTime()) / 1_000_000L;
-                            if (remainingTotalMs <= 0) return null;
-                            long clickTimeoutMs = Math.min(remainingTotalMs, CONFIRMATION_CLICK_TIMEOUT_MS);
+                    if (!confirmed && remainingNanos(detectStartNanos, confirmationWindowNanos) > 0L) {
+                        Locator confirmation = findConfirmation(candidate);
+                        if (confirmation != null) {
+                            long remainingTotalMs = remainingNanos(openStartNanos, totalTimeoutNanos) / 1_000_000L;
+                            if (remainingTotalMs <= 0L) return null;
                             confirmationPage = candidate;
-                            confirmationUrl = candidate.url();
+                            confirmationUrl = safeUrl(candidate);
+                            // “已向BOSS发送消息”也是首次打招呼的结果通知，不能据此改成旧会话。
                             // 每次只点击一次；弹框仍在或跳转未完成时继续等待，不能发送。
                             confirmed = true;
-                            try {
-                                confirmation.click(new Locator.ClickOptions().setTimeout(clickTimeoutMs));
-                            } catch (PlaywrightException clickError) {
-                                boolean navigated = candidate.isClosed()
-                                        || !confirmationUrl.equals(safeUrl(candidate))
-                                        || popups.stream().anyMatch(p -> !p.isClosed() && p != candidate);
-                                if (navigated) {
-                                    log.debug("点击确认框时已触发页面切换，继续等待聊天页：{}", clickError.getMessage());
-                                } else {
-                                    log.warn("弹框确认点击失败（超时={}ms），跳过当前岗位：{}", clickTimeoutMs, clickError.getMessage());
-                                    return null;
-                                }
+                            long clickTimeoutMs = Math.min(remainingTotalMs, CONFIRMATION_CLICK_TIMEOUT_MS);
+                            if (!clickConfirmation(candidate, confirmation, confirmationUrl, clickTimeoutMs)) {
+                                return null;
                             }
-                            log.info("已点击已沟通确认框内的【继续沟通】，等待聊天页跳转");
+                            continue;
                         }
+                    }
+                    if (isWaitingForNavigation(candidate, confirmationPage, confirmationUrl, confirmed, repeat, entryUrl)) {
                         continue;
                     }
-                    if (confirmed && candidate == confirmationPage && candidate.url().equals(confirmationUrl)) {
-                        continue;
-                    }
-                    if (repeat && candidate == origin && candidate.url().equals(entryUrl)) continue;
-                    // 每轮新建定位器，避免导航后继续使用旧 frame 的输入框。
-                    Locator input = candidate.locator(INPUT).first();
-                    if (input.isVisible() && input.isEditable(new Locator.IsEditableOptions().setTimeout(500))) {
+                    Locator input = findReadyChatInput(candidate);
+                    if (input != null) {
                         return new Chat(candidate, input, repeat);
                     }
                 } catch (PlaywrightException navigationError) {
                     log.debug("聊天页正在切换，继续等待：{}", navigationError.getMessage());
                 }
             }
-            Page pump = !origin.isClosed() ? origin : popups.stream().filter(p -> !p.isClosed()).findFirst().orElse(null);
-            if (pump == null) return null;
-            try {
-                pump.waitForTimeout(100);
-            } catch (PlaywrightException navigationError) {
-                log.debug("等待聊天页时页面已切换：{}", navigationError.getMessage());
-            }
+            if (!pumpEvents()) return null;
         }
         log.warn("等待聊天页超时，未发送消息；请检查是否存在未识别的弹框");
         return null;
     }
 
+    private List<Page> candidatePages() {
+        List<Page> candidates = new ArrayList<>(popups);
+        if (candidates.stream().allMatch(Page::isClosed)) {
+            candidates.add(origin);
+        }
+        return candidates;
+    }
+
+    private boolean clickConfirmation(Page candidate, Locator confirmation, String confirmationUrl, long clickTimeoutMs) {
+        int popupCountBeforeClick = popups.size();
+        try {
+            confirmation.click(new Locator.ClickOptions().setTimeout(clickTimeoutMs));
+            log.info("已点击已沟通确认框内的【继续沟通】，等待聊天页跳转");
+            return true;
+        } catch (PlaywrightException clickError) {
+            if (hasNavigatedAfterClick(candidate, confirmationUrl, popupCountBeforeClick)) {
+                log.debug("点击确认框时已触发页面切换，继续等待聊天页：{}", clickError.getMessage());
+                return true;
+            }
+            log.warn("弹框确认点击失败（超时={}ms），跳过当前岗位：{}", clickTimeoutMs, clickError.getMessage());
+            return false;
+        }
+    }
+
+    private boolean hasNavigatedAfterClick(Page candidate, String confirmationUrl, int popupCountBeforeClick) {
+        if (candidate.isClosed()) {
+            return true;
+        }
+        String currentUrl = safeUrl(candidate);
+        if (confirmationUrl != null && currentUrl != null && !confirmationUrl.equals(currentUrl)) {
+            return true;
+        }
+        return hasNewOpenPopupSince(popupCountBeforeClick, candidate);
+    }
+
+    private boolean hasNewOpenPopupSince(int popupCountBeforeClick, Page candidate) {
+        for (int i = popupCountBeforeClick; i < popups.size(); i++) {
+            Page popup = popups.get(i);
+            if (popup != null && popup != candidate && !popup.isClosed()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isWaitingForNavigation(
+            Page candidate,
+            Page confirmationPage,
+            String confirmationUrl,
+            boolean confirmed,
+            boolean repeat,
+            String entryUrl) {
+        if (confirmed && candidate == confirmationPage && Objects.equals(confirmationUrl, candidate.url())) {
+            return true;
+        }
+        return repeat && candidate == origin && Objects.equals(entryUrl, candidate.url());
+    }
+
+    private Locator findReadyChatInput(Page candidate) {
+        // 每轮新建定位器，避免导航后继续使用旧 frame 的输入框。
+        Locator input = candidate.locator(INPUT).first();
+        return input.isVisible() && input.isEditable(new Locator.IsEditableOptions().setTimeout(500))
+                ? input : null;
+    }
+
+    private boolean pumpEvents() {
+        Page pump = !origin.isClosed()
+                ? origin
+                : popups.stream().filter(p -> !p.isClosed()).findFirst().orElse(null);
+        if (pump == null) {
+            return false;
+        }
+        try {
+            pump.waitForTimeout(100);
+        } catch (PlaywrightException navigationError) {
+            log.debug("等待聊天页时页面已切换：{}", navigationError.getMessage());
+        }
+        return true;
+    }
+
     private Locator findConfirmation(Page page) {
         Locator greetConfirm = page.locator(GREET_CONFIRM);
-        if (greetConfirm.count() == 1 && greetConfirm.isVisible()
-                && "继续沟通".equals(greetConfirm.textContent().trim())) return greetConfirm;
+        if (greetConfirm.count() == 1 && greetConfirm.isVisible()) {
+            String text = greetConfirm.textContent();
+            if (text != null && "继续沟通".equals(text.trim())) {
+                return greetConfirm;
+            }
+        }
         Locator stays = page.locator(STAY);
         for (int i = 0; i < stays.count(); i++) {
             Locator container = stays.nth(i).locator(CONFIRM_CONTAINER);
@@ -132,6 +213,19 @@ final class BossChatNavigator implements AutoCloseable {
             if (confirm.count() == 1 && confirm.isVisible()) return confirm;
         }
         return null;
+    }
+
+    private long remainingNanos(long startNanos, long durationNanos) {
+        long elapsed = Math.max(0L, nanoClock.getAsLong() - startNanos);
+        return durationNanos - elapsed;
+    }
+
+    private static long toNanosSaturated(long millis) {
+        return TimeUnit.MILLISECONDS.toNanos(Math.max(0L, millis));
+    }
+
+    private static boolean shouldStop(Supplier<Boolean> stop) {
+        return stop != null && Boolean.TRUE.equals(stop.get());
     }
 
     private String safeUrl(Page page) {
@@ -150,7 +244,9 @@ final class BossChatNavigator implements AutoCloseable {
             log.debug("移除弹窗监听器失败：{}", error.getMessage());
         }
         // 只清理由当前岗位点击产生的新窗口，不影响其他招聘平台标签页。
-        for (Page popup : popups) closePage(popup);
+        for (Page popup : new ArrayList<>(popups)) {
+            closePage(popup);
+        }
         closePage(origin);
     }
 

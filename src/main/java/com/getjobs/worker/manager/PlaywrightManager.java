@@ -1,8 +1,6 @@
 package com.getjobs.worker.manager;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.getjobs.application.entity.CookieEntity;
 import com.getjobs.application.service.CookieService;
 import com.microsoft.playwright.*;
@@ -224,92 +222,6 @@ public class PlaywrightManager {
         return true;
     }
 
-    // Chromium 142+ 本地网络 / 回环访问权限（"Access other apps and services on this device"）。
-    // 网页探测 127.0.0.1 时会触发原生权限气泡，阻塞 page.close() 并锁死 Playwright 线程；
-    // 通过持久化 profile Preferences 默认设为拒绝（2 = BLOCK），不覆盖 Patchright 的 --disable-features。
-    private static final List<String> LOCAL_NETWORK_CONTENT_SETTING_KEYS = List.of(
-            "local_network_access",
-            "local_network",
-            "loopback_network"
-    );
-    private static final int CONTENT_SETTING_BLOCK = 2;
-
-    /**
-     * 启动前清理持久化 profile 的 Preferences：
-     * 1) 把“上次崩溃退出”标记改回正常，避免弹出“要恢复页面吗？”模态框挂起 CDP；
-     * 2) 禁止网页访问本地/回环网络权限，避免 Chromium 142+ 弹出原生权限气泡阻塞 page.close()。
-     */
-    private void sanitizeProfileExitState() {
-        sanitizeProfilePreferences(USER_DATA_DIR);
-    }
-
-    static void sanitizeProfilePreferences(Path userDataDir) {
-        Path defaultDir = userDataDir.resolve("Default");
-        Path preferences = defaultDir.resolve("Preferences");
-        try {
-            ObjectMapper mapper = new ObjectMapper();
-            ObjectNode rootNode;
-            if (Files.isRegularFile(preferences)) {
-                JsonNode root = mapper.readTree(preferences.toFile());
-                if (!(root instanceof ObjectNode existingRoot)) {
-                    return;
-                }
-                rootNode = existingRoot;
-            } else {
-                Files.createDirectories(defaultDir);
-                rootNode = mapper.createObjectNode();
-            }
-
-            ObjectNode profileNode = getOrCreateObject(rootNode, "profile");
-            boolean changed = false;
-
-            // 1. 清除崩溃退出标记
-            if (profileNode.has("exit_type") || profileNode.has("exited_cleanly")) {
-                String exitType = profileNode.path("exit_type").asText("");
-                boolean exitedCleanly = profileNode.path("exited_cleanly").asBoolean(true);
-                if (!"Normal".equals(exitType) || !exitedCleanly) {
-                    profileNode.put("exit_type", "Normal");
-                    profileNode.put("exited_cleanly", true);
-                    changed = true;
-                    log.info("已清除浏览器 profile 的崩溃退出标记（原 exit_type={}），避免弹出\"要恢复页面吗？\"", exitType);
-                }
-            }
-
-            // 2. 默认拒绝本地网络 / 回环网络访问权限，抑制 Chromium 142+ 原生权限气泡
-            ObjectNode contentSettings = getOrCreateObject(profileNode, "content_settings");
-            ObjectNode exceptions = getOrCreateObject(contentSettings, "exceptions");
-            boolean lnaUpdated = false;
-            for (String key : LOCAL_NETWORK_CONTENT_SETTING_KEYS) {
-                ObjectNode settingMap = getOrCreateObject(exceptions, key);
-                JsonNode wildcard = settingMap.get("*,*");
-                if (!(wildcard instanceof ObjectNode wildcardNode)
-                        || wildcardNode.path("setting").asInt(-1) != CONTENT_SETTING_BLOCK) {
-                    ObjectNode rule = (wildcard instanceof ObjectNode existing) ? existing : settingMap.putObject("*,*");
-                    rule.put("setting", CONTENT_SETTING_BLOCK);
-                    lnaUpdated = true;
-                    changed = true;
-                }
-            }
-
-            if (changed) {
-                mapper.writeValue(preferences.toFile(), rootNode);
-                if (lnaUpdated) {
-                    log.info("已在浏览器 profile Preferences 中配置禁止本地/回环网络访问权限，避免弹出原生权限提示框");
-                }
-            }
-        } catch (Exception e) {
-            log.warn("清理 profile Preferences 失败（不影响启动）: {}", e.getMessage());
-        }
-    }
-
-    private static ObjectNode getOrCreateObject(ObjectNode parent, String field) {
-        JsonNode existing = parent.get(field);
-        if (existing instanceof ObjectNode objectNode) {
-            return objectNode;
-        }
-        return parent.putObject(field);
-    }
-
     /** Playwright 线程上是否有前台任务在跑（投递、初始化等） */
     public boolean isPlaywrightBusy() {
         return playwrightQueueDepth.get() > 0;
@@ -346,8 +258,8 @@ public class PlaywrightManager {
             playwright = createPlaywright();
             log.info("✓ Playwright引擎已启动 (driver: {})", describeDriver());
 
-            // 清掉上次的"崩溃退出"标记，双保险（命令行标志偶尔不生效）
-            sanitizeProfileExitState();
+            // 启动前清理持久化 profile 的崩溃退出标记，并默认禁止本地/回环网络权限提示框
+            ChromiumProfilePreferences.sanitize(USER_DATA_DIR);
 
             // 用持久化上下文启动：Patchright 官方明确要求用 launchPersistentContext，
             // 而不是 launch() + newContext()。登录态直接落盘到 USER_DATA_DIR。
