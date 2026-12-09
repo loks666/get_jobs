@@ -194,8 +194,46 @@ export default function BossPage() {
       ],
     })
 
+    // Boss 投递任务状态走事件驱动：任一标签页开始/停止/结束任务，后端广播 task-state，
+    // 其余标签页据此切换按钮，避免出现「任务已在运行却只有开始投递」的死角。
+    const taskStateClient = createSSEWithBackoff(`${API_BASE}/api/boss/stream`, {
+      onError: (e, attempt, delay) => {
+        console.warn(`[SSE] Boss任务状态连接错误，准备第${attempt}次重连，延迟 ${delay}ms`, e)
+      },
+      listeners: [
+        {
+          name: 'connected',
+          handler: (event) => {
+            try {
+              const data = JSON.parse(event.data)
+              if (typeof data.bossRunning === 'boolean') {
+                setIsDelivering(data.bossRunning)
+              }
+            } catch (error) {
+              console.error('[SSE] 解析Boss任务状态连接消息失败:', error)
+            }
+          },
+        },
+        {
+          name: 'task-state',
+          handler: (event) => {
+            try {
+              const data = JSON.parse(event.data)
+              if (typeof data.isRunning === 'boolean') {
+                setIsDelivering(data.isRunning)
+              }
+            } catch (error) {
+              console.error('[SSE] 解析Boss任务状态消息失败:', error)
+            }
+          },
+        },
+        { name: 'ping', handler: () => {} },
+      ],
+    })
+
     return () => {
       client.close()
+      taskStateClient.close()
     }
   }, [])
 
@@ -586,13 +624,19 @@ export default function BossPage() {
       if (data.success) {
         // 启动成功：不弹框，进度通过 SSE 推送
       } else {
-        // 启动失败必须让用户看见。
-        // 之前这里只写 console.warn，后端返回"请先登录"或"任务已在运行中"时，
-        // 界面上一点反应都没有，看着就像按钮坏了。
+        // 任务已在别处运行时，后端返回 status=running。
+        // 此时把状态同步为运行中，让当前页面直接出现「停止投递」入口。
+        const runningElsewhere = data.status === 'running'
+        setIsDelivering(runningElsewhere)
         console.warn('启动失败：', data.message)
-        setSaveResult({ success: false, title: '启动失败', message: data.message || '启动投递失败，请查看后端日志' })
+        setSaveResult({
+          success: false,
+          title: runningElsewhere ? '任务已在运行' : '启动失败',
+          message: runningElsewhere
+            ? '投递任务已在另一个页面启动，本页已同步为运行状态，可直接点击「停止投递」。'
+            : (data.message || '启动投递失败，请查看后端日志'),
+        })
         setShowSaveDialog(true)
-        setIsDelivering(false)
       }
     } catch (error) {
       console.error('Failed to start delivery:', error)

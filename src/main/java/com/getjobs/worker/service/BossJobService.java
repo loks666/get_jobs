@@ -35,6 +35,24 @@ public class BossJobService implements JobPlatformService {
     private volatile boolean shouldStop = false;
     // 本次任务的开始时间（毫秒），用于判断任务是不是卡死了
     private volatile long runningSince = 0L;
+    // 任务运行状态变化监听器：变化时回调，由控制器通过 SSE 广播给所有页面
+    private volatile Consumer<Boolean> runningStateListener = null;
+
+    /** 注册任务运行状态监听器（用于事件驱动的页面同步） */
+    public void setRunningStateListener(Consumer<Boolean> listener) {
+        this.runningStateListener = listener;
+    }
+
+    private void notifyRunningState(boolean running) {
+        Consumer<Boolean> listener = runningStateListener;
+        if (listener != null) {
+            try {
+                listener.accept(running);
+            } catch (Exception e) {
+                log.warn("广播Boss任务运行状态失败: {}", e.getMessage());
+            }
+        }
+    }
 
     @Override
     public void executeDelivery(Consumer<JobProgressMessage> progressCallback) {
@@ -66,6 +84,7 @@ public class BossJobService implements JobPlatformService {
             isRunning = true;
             shouldStop = false;
             runningSince = System.currentTimeMillis();
+            notifyRunningState(true);
 
             // 暂停后台登录监控，避免与投递流程并发访问同一Page
             playwrightManager.pauseBossMonitoring();
@@ -106,6 +125,7 @@ public class BossJobService implements JobPlatformService {
             isRunning = false;
             shouldStop = false;
             runningSince = 0L;
+            notifyRunningState(false);
             // 恢复后台登录监控
             try {
                 playwrightManager.resumeBossMonitoring();
@@ -139,6 +159,7 @@ public class BossJobService implements JobPlatformService {
                         FORCE_RESET_GRACE_MS / 1000);
                 isRunning = false;
                 runningSince = 0L;
+                notifyRunningState(false);
                 try {
                     playwrightManager.resumeBossMonitoring();
                 } catch (Exception ignored) {}
