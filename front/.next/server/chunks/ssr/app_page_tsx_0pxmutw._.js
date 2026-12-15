@@ -1,0 +1,3 @@
+module.exports=[60350,a=>{"use strict";var b=a.i(9215),c=a.i(55244),d=a.i(25241);a.s(["default",0,function(){let a=(0,d.useRouter)();return(0,c.useEffect)(()=>{a.replace("/env-config")},[a]),(0,b.jsxs)(b.Fragment,{children:[(0,b.jsx)("meta",{httpEquiv:"refresh",content:"0; url=/env-config"}),(0,b.jsx)("noscript",{children:(0,b.jsx)("a",{href:"/env-config",children:"进入管理页面"})})]})}])}];
+
+//# sourceMappingURL=app_page_tsx_0pxmutw._.js.map

@@ -1,0 +1,15 @@
+{
+  "/51job/analysis/page": "app/51job/analysis/page.js",
+  "/51job/page": "app/51job/page.js",
+  "/_global-error/page": "app/_global-error/page.js",
+  "/_not-found/page": "app/_not-found/page.js",
+  "/ai-config/page": "app/ai-config/page.js",
+  "/boss/analysis/page": "app/boss/analysis/page.js",
+  "/boss/page": "app/boss/page.js",
+  "/env-config/page": "app/env-config/page.js",
+  "/favicon.ico/route": "app/favicon.ico/route.js",
+  "/liepin/page": "app/liepin/page.js",
+  "/page": "app/page.js",
+  "/zhilian/analysis/page": "app/zhilian/analysis/page.js",
+  "/zhilian/page": "app/zhilian/page.js"
+}

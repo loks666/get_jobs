@@ -1,0 +1,15 @@
+{
+  "/51job/analysis/page": "/51job/analysis",
+  "/51job/page": "/51job",
+  "/_global-error/page": "/_global-error",
+  "/_not-found/page": "/_not-found",
+  "/ai-config/page": "/ai-config",
+  "/boss/analysis/page": "/boss/analysis",
+  "/boss/page": "/boss",
+  "/env-config/page": "/env-config",
+  "/favicon.ico/route": "/favicon.ico",
+  "/liepin/page": "/liepin",
+  "/page": "/",
+  "/zhilian/analysis/page": "/zhilian/analysis",
+  "/zhilian/page": "/zhilian"
+}
