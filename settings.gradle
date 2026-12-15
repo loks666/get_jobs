@@ -1,1 +1,2 @@
+// Project identity: keep the Gradle name aligned with the repository name.
 rootProject.name = 'get_jobs'

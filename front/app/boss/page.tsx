@@ -1,5 +1,7 @@
 'use client'
 
+// Boss platform settings, delivery controls, and configuration persistence.
+
 import { useState, useEffect, useRef, useCallback } from 'react'
 import Image from 'next/image'
 import { createSSEWithBackoff } from '@/lib/sse'
@@ -31,6 +33,8 @@ interface BossConfig {
   sayHi?: string
   enableAi?: number
   sendImgResume?: number
+  allowRepeatChat?: number
+  repeatChatMessages?: string
   filterDeadHr?: number
   deadStatus?: string
 }
@@ -83,6 +87,7 @@ export default function BossPage() {
     scale: '',
     stage: '',
     sendImgResume: 0,
+    allowRepeatChat: 0,
     filterDeadHr: 0,
   })
   // 关键词显示用（无括号无引号，逗号分隔）
@@ -229,6 +234,8 @@ export default function BossPage() {
         }
         setConfig({
           ...data.config,
+          allowRepeatChat: data.config.allowRepeatChat ?? 0,
+          repeatChatMessages: data.config.repeatChatMessages ?? '',
           cityCode: normalizeCityCode(data.config.cityCode),
           jobType: normalizeJobType(data.config.jobType),
           // 没有图片时不能保留开启状态，否则开关会处于“开启但不可用”。
@@ -723,10 +730,53 @@ export default function BossPage() {
                 <BiImage className="text-primary" />
                 投递行为
               </CardTitle>
-              <CardDescription>设置发送打招呼语后的自动操作</CardDescription>
+              <CardDescription>设置打招呼语、重复沟通与图片简历发送行为，保存后在下次启动投递时生效</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="space-y-4">
+                <div className="space-y-2 rounded-lg border bg-muted/20 p-4">
+                  <Label htmlFor="sayHi">自定义打招呼语</Label>
+                  <textarea
+                    id="sayHi"
+                    rows={4}
+                    value={config.sayHi ?? ''}
+                    onChange={event => setConfig(prev => ({ ...prev, sayHi: event.target.value }))}
+                    placeholder="请输入你的自我介绍和求职意向"
+                    className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm leading-7 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  />
+                  <p className="text-sm text-muted-foreground">用于首次沟通的默认打招呼语；启用 AI 时优先使用 AI 生成内容，未生成有效内容时使用此文本。重复沟通仍使用下方的逐行随机消息。修改后点击“保存配置”，下次启动投递生效。</p>
+                </div>
+                <div className="flex flex-col gap-4 rounded-lg border bg-muted/20 p-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <Label htmlFor="allowRepeatChat" className="text-base font-medium">向已沟通 Boss 再次发送消息</Label>
+                    <p className="text-sm text-muted-foreground">
+                      开启后，遇到“继续沟通”会随机发送下方一行消息；关闭时跳过该岗位。首次沟通仍使用 AI 或默认打招呼语。
+                    </p>
+                  </div>
+                  <button
+                    id="allowRepeatChat"
+                    type="button"
+                    role="switch"
+                    aria-checked={config.allowRepeatChat === 1}
+                    aria-label="向已沟通 Boss 再次发送消息"
+                    onClick={() => setConfig(prev => ({ ...prev, allowRepeatChat: prev.allowRepeatChat === 1 ? 0 : 1 }))}
+                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 ${config.allowRepeatChat === 1 ? 'bg-primary' : 'bg-muted-foreground/40'}`}
+                  >
+                    <span aria-hidden="true" className={`pointer-events-none block h-5 w-5 rounded-full bg-background shadow-lg ring-0 transition-transform ${config.allowRepeatChat === 1 ? 'translate-x-5' : 'translate-x-0.5'}`} />
+                  </button>
+                </div>
+                <div className="space-y-2 rounded-lg border bg-muted/20 p-4">
+                  <Label htmlFor="repeatChatMessages">重复沟通消息（每行一条）</Label>
+                  <textarea
+                    id="repeatChatMessages"
+                    rows={7}
+                    value={config.repeatChatMessages ?? ''}
+                    onChange={event => setConfig(prev => ({ ...prev, repeatChatMessages: event.target.value }))}
+                    placeholder="每行填写一条想发送的消息"
+                    className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm leading-7 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  />
+                  <p className="text-sm text-muted-foreground">可自由编辑、添加或删除。每次从非空行中随机选一条，可能重复；全部清空时跳过重复沟通。点击“保存配置”后，下次启动投递生效。</p>
+                </div>
                 <div className="grid gap-4 rounded-lg border bg-muted/20 p-4 md:grid-cols-[minmax(0,1fr)_220px]">
                   <div className="space-y-3">
                     <div>
