@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { BiSave, BiKey, BiLinkExternal, BiCodeAlt, BiInfoCircle } from 'react-icons/bi'
+import { BiSave, BiKey, BiLinkExternal, BiCodeAlt, BiInfoCircle, BiPlug, BiLoaderAlt, BiCheckCircle, BiErrorCircle, BiX } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -21,6 +21,15 @@ export default function EnvConfig() {
   const [showApiKey, setShowApiKey] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<{
+    success: boolean
+    message: string
+    model?: string
+    endpoint?: string
+    latencyMs?: number
+    reply?: string
+  } | null>(null)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
 
@@ -111,6 +120,49 @@ export default function EnvConfig() {
     }
   }
 
+  const handleTestConnection = async () => {
+    setTesting(true)
+    setTestResult(null)
+    try {
+      const response = await fetch(`${API_BASE}/api/ai/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          baseUrl: envConfig.baseUrl,
+          apiKey: envConfig.apiKey,
+          model: envConfig.model,
+        }),
+      })
+
+      const result = await response.json()
+      if (response.ok && result.success) {
+        setTestResult({
+          success: true,
+          message: result.message || 'AI 连接测试成功',
+          model: result.data?.model,
+          endpoint: result.data?.endpoint,
+          latencyMs: result.data?.latencyMs,
+          reply: result.data?.reply,
+        })
+      } else {
+        setTestResult({
+          success: false,
+          message: result.message || `连接测试失败 (HTTP ${response.status})`,
+        })
+      }
+    } catch (error) {
+      console.error('测试AI连接失败:', error)
+      setTestResult({
+        success: false,
+        message: '测试失败，请检查后端服务连接！',
+      })
+    } finally {
+      setTesting(false)
+    }
+  }
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -118,15 +170,82 @@ export default function EnvConfig() {
         title="环境变量配置"
         subtitle=".env_template 环境变量管理"
         actions={
-          <Button
-            onClick={() => handleSave(false)}
-            size="sm"
-            className="rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105"
-          >
-            <BiSave className="mr-1" /> 保存配置
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              onClick={handleTestConnection}
+              size="sm"
+              className="rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105"
+              type="button"
+              disabled={testing}
+            >
+              {testing ? (
+                <>
+                  <BiLoaderAlt className="mr-1 animate-spin" /> 测试中...
+                </>
+              ) : (
+                <>
+                  <BiPlug className="mr-1" /> 测试连接
+                </>
+              )}
+            </Button>
+            <Button
+              onClick={() => handleSave(false)}
+              size="sm"
+              className="rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105"
+              type="button"
+              disabled={saving}
+            >
+              <BiSave className="mr-1" /> 保存配置
+            </Button>
+          </div>
         }
       />
+
+      {testResult && (
+        <Card
+          className={`animate-in fade-in slide-in-from-top-2 duration-300 ${
+            testResult.success
+              ? 'border-emerald-500/30 bg-emerald-500/5'
+              : 'border-red-500/30 bg-red-500/5'
+          }`}
+        >
+          <CardContent className="pt-5 pb-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                {testResult.success ? (
+                  <BiCheckCircle className="h-5 w-5 text-emerald-500 flex-shrink-0 mt-0.5" />
+                ) : (
+                  <BiErrorCircle className="h-5 w-5 text-red-500 flex-shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-1 min-w-0">
+                  <p className="text-sm font-medium text-foreground">{testResult.message}</p>
+                  {testResult.success && (
+                    <div className="text-xs text-muted-foreground space-y-1">
+                      <p className="break-all">
+                        模型：<code className="bg-muted px-1.5 py-0.5 rounded">{testResult.model}</code>
+                        {typeof testResult.latencyMs === 'number' && (
+                          <span className="ml-3">耗时：{testResult.latencyMs} ms</span>
+                        )}
+                      </p>
+                      {testResult.reply && (
+                        <p className="break-words">模型回复：{testResult.reply}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭测试结果"
+                onClick={() => setTestResult(null)}
+                className="text-muted-foreground hover:text-foreground transition-colors"
+              >
+                <BiX className="h-5 w-5" />
+              </button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {loading && (
         <Card className="border-blue-500/20 bg-blue-500/5">

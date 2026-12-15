@@ -126,4 +126,36 @@ public class AiConfigController {
             return ResponseEntity.internalServerError().body(response);
         }
     }
+
+    /**
+     * AI 连接测试接口（POST）
+     * 可选传入 baseUrl / apiKey / model / prompt，未传入时自动读取已保存的环境配置。
+     */
+    @PostMapping("/test")
+    public ResponseEntity<Map<String, Object>> testConnection(
+            @RequestBody(required = false) Map<String, String> requestBody) {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            String baseUrl = requestBody != null ? requestBody.get("baseUrl") : null;
+            String apiKey = requestBody != null ? requestBody.get("apiKey") : null;
+            String model = requestBody != null ? requestBody.get("model") : null;
+            String prompt = requestBody != null ? requestBody.get("prompt") : null;
+
+            Map<String, Object> result = aiService.testConnection(baseUrl, apiKey, model, prompt);
+            response.put("success", true);
+            response.put("data", result);
+            response.put("message", "AI 连接测试成功");
+            return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            log.warn("AI 连接测试参数校验失败: {}", e.getMessage());
+            response.put("success", false);
+            response.put("message", e.getMessage());
+            return ResponseEntity.badRequest().body(response);
+        } catch (Exception e) {
+            log.error("AI 连接测试失败", e);
+            response.put("success", false);
+            response.put("message", "连接测试失败: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
 }
