@@ -654,8 +654,8 @@ public class BossService {
      * 薪资解析结果
      */
     public static class SalaryInfo {
-        public Integer minK;      // 最小K（单位：K/月）
-        public Integer maxK;      // 最大K（单位：K/月）
+        public Double minK;       // 最小K（单位：K/月）
+        public Double maxK;       // 最大K（单位：K/月）
         public Integer months;    // 月数（默认12）
         public Double medianK;    // 中位数K
         public Long annualTotal;  // 年包（单位：元）
@@ -685,25 +685,25 @@ public class BossService {
         }
 
         // 提取区间或单值（K/k）
-        Integer minK = null, maxK = null;
-        Matcher mRange = Pattern.compile("^(\\d+)-(\\d+)[Kk]$").matcher(s);
-        Matcher mSingle = Pattern.compile("^(\\d+)[Kk]$").matcher(s);
+        Double minK = null, maxK = null;
+        Matcher mRange = Pattern.compile("^(\\d+(?:\\.\\d+)?)-(\\d+(?:\\.\\d+)?)[Kk]$").matcher(s);
+        Matcher mSingle = Pattern.compile("^(\\d+(?:\\.\\d+)?)[Kk]$").matcher(s);
         if (mRange.find()) {
-            minK = Integer.parseInt(mRange.group(1));
-            maxK = Integer.parseInt(mRange.group(2));
+            minK = Double.parseDouble(mRange.group(1));
+            maxK = Double.parseDouble(mRange.group(2));
         } else if (mSingle.find()) {
-            minK = Integer.parseInt(mSingle.group(1));
+            minK = Double.parseDouble(mSingle.group(1));
             maxK = minK;
         } else {
-            // 尝试更宽松解析：去掉非数字和K以外字符
-            String cleaned = s.replaceAll("[^0-9Kk\\-]", "");
-            mRange = Pattern.compile("^(\\d+)-(\\d+)[Kk]$").matcher(cleaned);
-            mSingle = Pattern.compile("^(\\d+)[Kk]$").matcher(cleaned);
+            // 宽松解析时保留小数点，避免将 3.5K 改写成 35K
+            String cleaned = s.replaceAll("[^0-9.Kk\\-]", "");
+            mRange = Pattern.compile("^(\\d+(?:\\.\\d+)?)-(\\d+(?:\\.\\d+)?)[Kk]$").matcher(cleaned);
+            mSingle = Pattern.compile("^(\\d+(?:\\.\\d+)?)[Kk]$").matcher(cleaned);
             if (mRange.find()) {
-                minK = Integer.parseInt(mRange.group(1));
-                maxK = Integer.parseInt(mRange.group(2));
+                minK = Double.parseDouble(mRange.group(1));
+                maxK = Double.parseDouble(mRange.group(2));
             } else if (mSingle.find()) {
-                minK = Integer.parseInt(mSingle.group(1));
+                minK = Double.parseDouble(mSingle.group(1));
                 maxK = minK;
             }
         }

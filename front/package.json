@@ -3,6 +3,7 @@
   "version": "2.0.1",
   "private": true,
   "scripts": {
+    "test": "node --experimental-strip-types --test lib/salary.test.mjs",
     "dev": "node start-dev.mjs",
     "build": "next build",
     "build:prod": "next build && node scripts/copy-dist.mjs",
