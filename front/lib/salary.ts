@@ -29,8 +29,8 @@ export function parseSalary(raw?: string): SalaryInfo | undefined {
   let minK: number | undefined
   let maxK: number | undefined
 
-  const range = s.match(/^(\d+)-(\d+)[Kk]$/)
-  const single = s.match(/^(\d+)[Kk]$/)
+  const range = s.match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)[Kk]$/)
+  const single = s.match(/^(\d+(?:\.\d+)?)[Kk]$/)
   if (range) {
     minK = Number(range[1])
     maxK = Number(range[2])
@@ -38,10 +38,10 @@ export function parseSalary(raw?: string): SalaryInfo | undefined {
     minK = Number(single[1])
     maxK = minK
   } else {
-    // 宽松解析：仅保留数字、K 与连字符
-    const cleaned = s.replace(/[^0-9Kk\-]/g, "")
-    const r2 = cleaned.match(/^(\d+)-(\d+)[Kk]$/)
-    const s2 = cleaned.match(/^(\d+)[Kk]$/)
+    // 宽松解析：保留小数点，避免将 3.5K 改写成 35K
+    const cleaned = s.replace(/[^0-9.Kk\-]/g, "")
+    const r2 = cleaned.match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)[Kk]$/)
+    const s2 = cleaned.match(/^(\d+(?:\.\d+)?)[Kk]$/)
     if (r2) {
       minK = Number(r2[1])
       maxK = Number(r2[2])
