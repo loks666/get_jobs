@@ -1,6 +1,7 @@
 package com.getjobs.worker.liepin;
 
-import com.getjobs.worker.utils.PlaywrightUtil;
+import com.microsoft.playwright.ElementHandle;
+import com.microsoft.playwright.TimeoutError;
 import com.getjobs.application.service.LiepinService;
 import com.getjobs.application.entity.LiepinEntity;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -38,9 +39,7 @@ public class Liepin {
         System.setProperty("log.name", "liepin");
     }
 
-    private int maxPage = 50;
     private final List<String> resultList = new ArrayList<>();
-    private final List<LiepinEntity> lastApiEntities = new ArrayList<>();
     private boolean monitoringRegistered = false;
     @Setter
     private LiepinConfig config;
@@ -63,6 +62,7 @@ public class Liepin {
     public void prepare() {
         this.startDate = new Date();
         this.resultList.clear();
+        contacted.clear();
 
         // 监控猎聘接口请求与返回，输出被拦截的URL（精确匹配PC搜索相关接口）
         if (page != null && !monitoringRegistered) {
@@ -150,8 +150,7 @@ public class Liepin {
             if (!cardList.isArray()) {
                 return;
             }
-            // 无限滚动翻页时保留前序卡片索引对齐（新关键词开始时已在 submit() 中 clear）
-            java.util.List<LiepinEntity> batchEntities = new ArrayList<>();
+            List<LiepinEntity> batchEntities = new ArrayList<>();
             for (JsonNode item : cardList) {
                 JsonNode job = item.path("job");
                 JsonNode comp = item.path("comp");
@@ -182,8 +181,6 @@ public class Liepin {
                 entity.setHrTitle(readText(recruiter.path("recruiterTitle")));
                 entity.setHrImId(readText(recruiter.path("imId")));
 
-                // 缓存到内存供页面投递显示使用（避免从页面读取文本）
-                lastApiEntities.add(entity);
                 batchEntities.add(entity);
             }
             // 批量持久化：仅不存在时插入，默认 delivered=0
@@ -220,11 +217,6 @@ public class Liepin {
         return null;
     }
 
-    private String safeText(String s) {
-        if (s == null) return null;
-        return s.replaceAll("\n", " ").replaceAll("【 ", "[").replaceAll(" 】", "]");
-    }
-
     private boolean shouldStop() {
         return shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get());
     }
@@ -237,105 +229,198 @@ public class Liepin {
         }
     }
 
+    private final java.util.Set<String> contacted = new java.util.HashSet<>();
+
     private void submit(String keyword) {
         // 清洗关键词：去掉前后引号与多余空白
-        String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
-        if (cleanKeyword.isEmpty()) {
+        String key = keyword == null ? "" : keyword.replace("\"", "").trim();
+        if (key.isEmpty()) {
             return;
         }
-        lastApiEntities.clear();
-        String encodedKeyword = java.net.URLEncoder.encode(cleanKeyword, java.nio.charset.StandardCharsets.UTF_8)
+        String encodedKeyword = java.net.URLEncoder.encode(key, java.nio.charset.StandardCharsets.UTF_8)
                 .replace("+", "%20");
         page.navigate(getSearchUrl() + "&key=" + encodedKeyword);
 
-        // 先等待岗位卡片挂载；若该关键词无结果则直接跳到下一个关键词，不中断整轮任务
+        Locator cards = page.locator(JOB_CARDS);
         try {
-            page.waitForSelector(
-                JOB_CARDS,
-                new Page.WaitForSelectorOptions()
-                    .setState(WaitForSelectorState.ATTACHED)
-                    .setTimeout(10000)
-            );
-        } catch (Exception e) {
-            info(String.format("【%s】未搜索到岗位或加载超时，跳过该关键词", cleanKeyword));
+            cards.first().waitFor(new Locator.WaitForOptions().setState(WaitForSelectorState.ATTACHED).setTimeout(15000));
+        } catch (TimeoutError e) {
+            log.warn("[猎聘] 岗位加载超时，url={}，页面结构诊断: {}", page.url(), diagnosePaginationDom());
+            info("【" + key + "】未加载出岗位，跳过该关键词");
             return;
         }
-
-        // 默认至少投递第 1 页；当存在分页组件时再解析总页数（单页结果可能不渲染分页条）
-        maxPage = 1;
-        try {
-            page.waitForSelector(
-                PAGINATION_BOX,
-                new Page.WaitForSelectorOptions()
-                    .setState(WaitForSelectorState.ATTACHED)
-                    .setTimeout(3000)
-            );
-            Locator paginationBox = page.locator(PAGINATION_BOX).first();
-            if (paginationBox.count() > 0) {
-                setMaxPage(paginationBox.locator("li"));
+        var seen = new java.util.HashSet<String>();
+        int idle = 0;
+        for (int batch = 1; batch <= 50 && !shouldStop(); batch++) {
+            Locator close = page.locator(SUBSCRIBE_CLOSE_BTN).first();
+            if (close.isVisible()) close.click(new Locator.ClickOptions().setTimeout(2000));
+            var before = snapshot(cards);
+            int start = seen.size(), success = resultList.size(), existing = 0, skipped = 0;
+            for (int i = 0; i < before.size(); i++) {
+                if (shouldStop()) return;
+                if (seen.size() >= 120) {
+                    info("已达到单个关键词 120 个岗位上限");
+                    return;
+                }
+                String id = before.get(i);
+                if (!seen.add(id)) continue;
+                if (contacted.contains(id)) {
+                    existing++;
+                    continue;
+                }
+                try {
+                    Locator card = cards.nth(i);
+                    if (!id.equals(card.evaluate(CARD_KEY))) {
+                        seen.remove(id); // 虚拟列表已复用节点，下轮重新定位
+                        continue;
+                    }
+                    if (!contact(card, id)) existing++;
+                } catch (TimeoutError e) {
+                    skipped++;
+                    if (skipped == 1) log.warn("[猎聘] 第{}张卡片未确认详情、聊天入口或聊天窗口，跳过", i + 1);
+                    log.debug("猎聘卡片等待超时", e);
+                } catch (com.microsoft.playwright.PlaywrightException e) {
+                    skipped++;
+                    log.warn("[猎聘] 卡片处理失败：{}", e.getMessage());
+                }
+                if (page.locator(CHAT_HEADER).first().isVisible()) {
+                    info("聊天窗口未关闭，停止当前关键词，避免误操作");
+                    return;
+                }
             }
-        } catch (Exception ignored) {
-            log.debug("【{}】未检测到分页条，按单页结果投递", cleanKeyword);
-        }
-        
-        for (int i = 0; i < maxPage; i++) {
-            if (shouldStop()) {
-                info("收到停止指令，结束分页循环");
-                return;
+            if (seen.size() > start) {
+                info(String.format("【%s】第%d批：新增岗位%d，确认聊天%d，已沟通%d，未确认%d，累计岗位%d",
+                        key, batch, seen.size() - start, resultList.size() - success, existing, skipped, seen.size()));
+                idle = 0;
+            }
+            if (shouldStop()) return;
+            // 处理卡片时可能已触发下一批请求，优先消费追加的卡片。
+            if (seen.size() > start && snapshot(cards).stream().anyMatch(k -> !seen.contains(k))) continue;
+            Locator next = page.locator(PAGINATION_BOX).locator(NEXT_PAGE).first();
+            if (next.isVisible()) {
+                if (next.isDisabled() || String.valueOf(next.getAttribute("class")).contains("ant-pagination-disabled")) break;
+                next.click(new Locator.ClickOptions().setTimeout(3000));
+            } else if (cards.count() > 0) {
+                cards.last().evaluate("""
+                    el => {
+                      el.scrollIntoView({block:'end', behavior:'instant'});
+                      let p = el.parentElement;
+                      while (p && !(p.scrollHeight > p.clientHeight && /auto|scroll/.test(getComputedStyle(p).overflowY)))
+                        p = p.parentElement;
+                      (p || document.scrollingElement).scrollBy({top: el.offsetHeight || 300, behavior:'instant'});
+                    }
+                    """);
             }
             try {
-                // 尝试关闭订阅弹窗
-                Locator closeBtn = page.locator(SUBSCRIBE_CLOSE_BTN);
-                if (closeBtn.count() > 0) {
-                    closeBtn.click();
-                }
-            } catch (Exception ignored) {
-            }
-            
-        // 等待岗位卡片挂载（不要求可见，避免因遮挡造成超时）
-        page.waitForSelector(
-            JOB_CARDS,
-            new Page.WaitForSelectorOptions()
-                .setState(WaitForSelectorState.ATTACHED)
-                .setTimeout(15000)
-        );
-            // 接口响应在卡片渲染前就已到达并被 onResponse 处理，这里不能再等 30 秒默认超时，
-            // 否则每页白白卡住半分钟。lastApiEntities 为空时才短暂等一下。
-            if (lastApiEntities.isEmpty()) {
-                try {
-                    page.waitForResponse(r -> {
-                        try {
-                            String u = r.url();
-                            return u != null && u.contains("com.liepin.searchfront4c.pc-search-job") && r.status() == 200;
-                        } catch (Exception ignored) { return false; }
-                    }, new Page.WaitForResponseOptions().setTimeout(3000), () -> {});
-                } catch (Exception ignored) {}
-            }
-            info(String.format("正在投递【%s】第【%d】页...", cleanKeyword, i + 1));
-            submitJob();
-            info(String.format("已投递第【%d】页所有的岗位...", i + 1));
-            
-            // 查找下一页按钮（AntD v5 结构）
-            Locator nextLi = page.locator(NEXT_PAGE);
-            if (nextLi.count() > 0) {
-                String cls = nextLi.first().getAttribute("class");
-                boolean disabled = cls != null && cls.contains("ant-pagination-disabled");
-                if (!disabled) {
-                    lastApiEntities.clear(); // 下一页接口数据到达前不要沿用上一页的
-                    Locator btn = nextLi.first().locator("button.ant-pagination-item-link");
-                    if (btn.count() > 0) {
-                        btn.first().click();
-                    } else {
-                        nextLi.first().click();
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
+                page.waitForCondition(() -> snapshot(cards).stream().anyMatch(k -> !seen.contains(k)),
+                        new Page.WaitForConditionOptions().setTimeout(2500));
+            } catch (TimeoutError e) {
+                if (next.isVisible() || ++idle >= 3) break;
             }
         }
-        info(String.format("【%s】关键词投递完成！", cleanKeyword));
+        info("【" + key + "】处理结束，去重后岗位：" + seen.size());
+    }
+
+    // jobId 可能超过 JS 安全整数范围，直接从原始属性提取字符串。
+    private static final String ID_JS = """
+            const jobId = el => {
+              const direct = el.getAttribute('data-job-id') || el.getAttribute('data-jobid');
+              if (direct && /^\\d+$/.test(direct)) return direct;
+              let raw = (el.getAttribute('data-tlg-ext') || '') + ' ' + (el.getAttribute('data-tlg-scm') || '');
+              try { raw = decodeURIComponent(raw); } catch {}
+              return raw.match(/["']?jobId["']?\\s*[:=]\\s*["']?(\\d+)/i)?.[1];
+            };
+            const clean = s => (s || '').replace(/\\s+/g,'');
+            const key = el => {
+              const child = el.querySelector('[data-job-id],[data-jobid],[data-tlg-ext*="jobId"]');
+              const id = jobId(el) || (child && jobId(child));
+              return id ? 'id:' + id : 'text:' + clean(el.innerText).replace(/聊一聊|继续聊/g,'');
+            };
+            """;
+    private static final String CARD_KEY = "el => {" + ID_JS + "return key(el);}";
+    private static final String SNAPSHOT = "els => {" + ID_JS + "return els.map(key);}";
+
+    @SuppressWarnings("unchecked")
+    private List<String> snapshot(Locator cards) {
+        return (List<String>) cards.evaluateAll(SNAPSHOT);
+    }
+
+    // 仅在当前卡片内，或不包含列表的独立详情区域内查找。详情切换期间禁止点击上一个岗位。
+    private static final String FIND_CHAT = "([card, expected, selector, panelSelector]) => {" + ID_JS + """
+            if (!card.isConnected || key(card) !== expected) return false;
+            const lines = card.innerText.split('\\n').map(clean).filter(Boolean);
+            const panel = document.querySelector(panelSelector);
+            const candidates = [...document.querySelectorAll('button,a,span,div,[role="button"]')]
+              .filter(b => b.childElementCount < 4 && !b.matches(':disabled,[aria-disabled="true"]') && b.textContent.length < 24 &&
+                /^(聊一聊|继续聊)$/.test(clean(b.textContent)) && b.getClientRects().length &&
+                getComputedStyle(b).visibility !== 'hidden');
+            for (const b of candidates) {
+              if (card.contains(b)) return b;
+              if (b.closest(selector)) continue;
+              if (panel ? !panel.contains(b) : b.getBoundingClientRect().left < card.getBoundingClientRect().right) continue;
+              for (let box = b; box && !box.querySelector(selector); box = box.parentElement) {
+                const id = jobId(box);
+                if (id && expected.startsWith('id:')) {
+                  if ('id:' + id === expected) return b;
+                  break;
+                }
+                if (box !== panel && box.parentElement && !box.parentElement.querySelector(selector)) continue;
+                const detail = clean(box.innerText);
+                const title = clean(card.querySelector('[class*="jobTitle"],[class*="job-title"],h3')?.innerText)
+                    || lines[0];
+                const company = clean(card.querySelector('[class*="companyName"],[class*="compName"],[class*="company-name"]')?.innerText)
+                    || lines.at(-2);
+                if (title && company && company !== title && company.length >= 3 &&
+                    detail.includes(title) && detail.includes(company) &&
+                    [...document.querySelectorAll(selector)].every(c => key(c) === expected || !(
+                      clean(c.innerText).includes(title) && clean(c.innerText).includes(company))))
+                  return b;
+                if (box === panel) break;
+              }
+            }
+            return false;
+            }
+            """;
+
+    private boolean contact(Locator card, String id) {
+        var options = new Locator.ClickOptions().setTimeout(3000);
+        Locator header = page.locator(CHAT_HEADER).first();
+        if (header.isVisible()) throw new IllegalStateException("请先关闭已有的猎聘聊天窗口");
+        card.hover(new Locator.HoverOptions().setTimeout(2500));
+        Locator inline = card.getByText(java.util.regex.Pattern.compile("^\\s*(聊一聊|继续聊)\\s*$")).first();
+        var element = card.elementHandle(new Locator.ElementHandleOptions().setTimeout(1500));
+        if (!id.equals(element.evaluate(CARD_KEY))) throw new TimeoutError("卡片已切换");
+        if (!inline.isVisible()) {
+            element.click(new ElementHandle.ClickOptions().setTimeout(3000));
+            if (page.locator(DETAIL_READY).count() > 0) {
+                page.locator(DETAIL_READY).first().waitFor(new Locator.WaitForOptions().setTimeout(4000));
+            }
+        }
+        var args = List.of(element, id, JOB_CARDS, DETAIL_PANEL);
+        var button = page.waitForFunction(FIND_CHAT, args,
+                new Page.WaitForFunctionOptions().setPollingInterval(150).setTimeout(3500)).asElement();
+        if (shouldStop()) throw new TimeoutError("已停止");
+        String label = button.textContent().replaceAll("\\s+", "");
+        boolean existing = label.equals("继续聊");
+        if (!existing && !label.equals("聊一聊")) throw new TimeoutError("聊天入口已变化");
+        if (!existing) {
+            button.click(new ElementHandle.ClickOptions().setTimeout(3000));
+            header.waitFor(new Locator.WaitForOptions().setTimeout(5000));
+            resultList.add(id);
+        }
+        contacted.add(id);
+        if (id.startsWith("id:")) {
+            try {
+                liepinService.markDelivered(Long.parseLong(id.substring(3)));
+            } catch (NumberFormatException e) {
+                log.warn("岗位编号超出数据库范围，未更新投递状态");
+            }
+        }
+        if (!existing) {
+            page.locator(CHAT_CLOSE).first().click(options);
+            header.waitFor(new Locator.WaitForOptions().setState(WaitForSelectorState.HIDDEN).setTimeout(3000));
+        }
+        return !existing;
     }
 
     private String getSearchUrl() {
@@ -353,235 +438,40 @@ public class Liepin {
         return sb.toString();
     }
 
-    private void setMaxPage(Locator lis) {
+    /**
+     * 分页元素缺失时，收集页面上与分页、职位卡片相关的类名和"下一页"文本位置，
+     * 用来判断是猎聘改版还是页面未加载完。
+     */
+    private String diagnosePaginationDom() {
         try {
-            int count = lis.count();
-            int detectedMax = 1;
-            for (int idx = 0; idx < count; idx++) {
-                String text = lis.nth(idx).textContent();
-                if (text != null && text.trim().matches("\\d+")) {
-                    int p = Integer.parseInt(text.trim());
-                    if (p > detectedMax) {
-                        detectedMax = p;
+            return String.valueOf(page.evaluate("""
+                    () => {
+                      const out = {};
+                      const uniq = arr => Array.from(new Set(arr)).slice(0, 40);
+                      const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+
+                      out.title = document.title;
+                      out.jobCards = document.querySelectorAll("%s").length;
+                      out.paginationLike = uniq(Array.from(document.querySelectorAll('[class*="pagination"], [class*="pager"], [class*="page-"]'))
+                        .map(el => (visible(el) ? '' : '(hidden) ') + el.tagName.toLowerCase() + '.' + el.className));
+                      out.cardsLike = uniq(Array.from(document.querySelectorAll('[class*="job-card"], [class*="jobCard"], [class*="job-list"], [class*="jobList"]'))
+                        .map(el => (visible(el) ? '' : '(hidden) ') + el.tagName.toLowerCase() + '.' + el.className));
+
+                      out.nextText = Array.from(document.querySelectorAll('a, button, li, span'))
+                        .filter(el => el.childElementCount === 0 && /下一页|下页|next/i.test((el.textContent || '').trim()))
+                        .slice(0, 5)
+                        .map(el => el.tagName.toLowerCase() + '.' + el.className + ' | 父: ' + (el.parentElement ? el.parentElement.tagName.toLowerCase() + '.' + el.parentElement.className : ''));
+
+                      out.modalText = uniq(Array.from(document.querySelectorAll('[class*="modal"], [class*="dialog"], [class*="popup"], [class*="captcha"], [class*="verify"]'))
+                        .filter(visible).map(el => el.tagName.toLowerCase() + '.' + el.className));
+
+                      out.scroll = { height: document.documentElement.scrollHeight, inner: window.innerHeight };
+                      return JSON.stringify(out);
                     }
-                }
-            }
-            // 单关键词最多翻 10 页（约 400 岗），保证 22 个关键词都能高效轮询覆盖
-            maxPage = Math.min(detectedMax, 10);
-        } catch (Exception ignored) {
+                    """.formatted(JOB_CARDS)));
+        } catch (Exception e) {
+            return "诊断失败: " + e;
         }
     }
 
-    private void submitJob() {
-        // 兼容猎聘 2026 登录态 V2 左右分栏改版（左侧列表点击 -> 右侧 #search-job-detail 出现“聊一聊”按钮）与旧版悬停卡片
-        int maxCardsPerKeyword = 120;
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < maxCardsPerKeyword; i++) {
-            if (shouldStop()) {
-                info("收到停止指令，结束卡片遍历");
-                return;
-            }
-            Locator jobCards = page.locator(JOB_CARDS);
-            int count = jobCards.count();
-            if (i >= count) {
-                break;
-            }
-            Locator currentJobCard = jobCards.nth(i);
-            String jobName = null;
-            String companyName = null;
-            String salary = null;
-            String recruiterName = null;
-            if (i < lastApiEntities.size()) {
-                LiepinEntity apiEntity = lastApiEntities.get(i);
-                jobName = safeText(apiEntity.getJobTitle());
-                companyName = safeText(apiEntity.getCompName());
-                salary = safeText(apiEntity.getJobSalaryText());
-                recruiterName = safeText(apiEntity.getHrName());
-            }
-            if (recruiterName == null) recruiterName = "HR";
-            if (jobName == null) jobName = "岗位";
-            if (companyName == null) companyName = "公司";
-            if (salary == null) salary = "";
-
-            Locator button = null;
-            String buttonText = "";
-            try {
-                try {
-                    currentJobCard.evaluate("el => el.scrollIntoView({behavior: 'instant', block: 'center'})");
-                } catch (Exception scrollError) {
-                    page.evaluate("window.scrollBy(0, 220)");
-                }
-
-                boolean isSplitView = page.locator(DETAIL_PANEL).count() > 0;
-                if (isSplitView) {
-                    // V2 左右分栏：点击左侧岗位卡片，右侧 #search-job-detail 加载详情并渲染“聊一聊”按钮
-                    currentJobCard.click(new Locator.ClickOptions().setForce(true).setTimeout(3000));
-                    Thread.sleep(450);
-                    try {
-                        page.waitForSelector(
-                            DETAIL_READY,
-                            new Page.WaitForSelectorOptions().setTimeout(4000)
-                        );
-                    } catch (Exception ignored) {}
-
-                    Locator detailRoot = page.locator(DETAIL_PANEL);
-                    Locator chatBtn = detailRoot.locator("button:has-text('聊一聊'), button:has-text('继续聊')").first();
-                    if (chatBtn.count() > 0 && chatBtn.isVisible()) {
-                        button = chatBtn;
-                        String t = chatBtn.textContent();
-                        buttonText = t != null ? t.trim() : "";
-                    }
-                } else {
-                    // 旧版单栏：悬停卡片出现“聊一聊”
-                    try {
-                        currentJobCard.hover(new Locator.HoverOptions().setForce(true).setTimeout(2000));
-                        Thread.sleep(250);
-                    } catch (Exception ignored) {}
-                    Locator chatBtn = currentJobCard.locator("button:has-text('聊一聊'), button:has-text('继续聊')").first();
-                    if (chatBtn.count() > 0 && chatBtn.isVisible()) {
-                        button = chatBtn;
-                        String t = chatBtn.textContent();
-                        buttonText = t != null ? t.trim() : "";
-                    }
-                }
-            } catch (Exception e) {
-                log.warn("处理猎聘岗位卡片异常: {}", e.getMessage());
-                continue;
-            }
-            
-            // 提取 jobId（用于更新投递状态）
-            Long jobIdForUpdate = null;
-            if (i < lastApiEntities.size()) {
-                jobIdForUpdate = lastApiEntities.get(i).getJobId();
-            }
-            if (jobIdForUpdate == null) {
-                jobIdForUpdate = extractJobIdFromCard(currentJobCard);
-            }
-
-            // 检查按钮文本并点击
-            if (button != null && buttonText.contains("聊一聊")) {
-                try {
-                    // 在点击按钮前进行鼠标微调，先向右移动2像素，再向左移动2像素
-                    try {
-                        var boundingBox = button.boundingBox();
-                        if (boundingBox != null) {
-                            double centerX = boundingBox.x + boundingBox.width / 2;
-                            double centerY = boundingBox.y + boundingBox.height / 2;
-                            
-                            // 先移动到按钮中心
-                            page.mouse().move(centerX, centerY);
-                            Thread.sleep(50);
-                            
-                            // 向右移动2像素
-                            page.mouse().move(centerX + 2, centerY);
-                            Thread.sleep(50);
-                            
-                            // 向左移动2像素（回到中心再向左2像素）
-                            page.mouse().move(centerX - 2, centerY);
-                            Thread.sleep(50);
-                            
-                            // 回到中心位置
-                            page.mouse().move(centerX, centerY);
-                            Thread.sleep(50);
-                            
-                            log.debug("完成鼠标微调，准备点击按钮");
-                        }
-                    } catch (Exception moveError) {
-                        log.warn("鼠标微调失败，直接点击按钮: {}", moveError.getMessage());
-                    }
-                    
-                    button.click(new Locator.ClickOptions().setForce(true).setTimeout(3000));
-                    // PlaywrightUtil.sleep(1); // 等待点击响应
-                    
-                    // 猎聘会自动发送打招呼语，所以我们只需要关闭聊天窗口
-                    try {
-                        // 等待聊天界面加载
-                        page.waitForSelector(CHAT_HEADER, new Page.WaitForSelectorOptions().setTimeout(3000));
-                        
-                        // 直接关闭聊天窗口
-                        Locator close = page.locator(CHAT_CLOSE);
-                        if (close.count() > 0) {
-                            PlaywrightUtil.sleep(1);
-                            close.click();
-                        }
-                        
-                        resultList.add(sb.append("【").append(companyName).append(" ").append(jobName).append(" ").append(salary).append(" ").append(recruiterName).append(" ").append("】").toString());
-                        sb.setLength(0);
-                        // 点击成功后标记为已投递
-                        if (jobIdForUpdate != null) {
-                            liepinService.markDelivered(jobIdForUpdate);
-                        }
-                        info(String.format("✓ 已发起沟通：%s | %s (%s)", companyName, jobName, salary));
-                        
-                    } catch (Exception e) {
-                        log.debug("关闭聊天窗口未命中旧选择器，按已发起沟通处理: {}", e.getMessage());
-                        // 即使关闭弹窗选择器未命中，点击“聊一聊”也已自动触发猎聘默认招呼语
-                        resultList.add(sb.append("【").append(companyName).append(" ").append(jobName).append(" ").append(salary).append(" ").append(recruiterName).append(" ").append("】").toString());
-                        sb.setLength(0);
-                        if (jobIdForUpdate != null) {
-                            liepinService.markDelivered(jobIdForUpdate);
-                        }
-                        info(String.format("✓ 已发起沟通：%s | %s (%s)", companyName, jobName, salary));
-                    }
-                    
-                } catch (Exception e) {
-                    log.error("点击按钮失败: {}", e.getMessage());
-                }
-            } else {
-                // 如果按钮是“继续聊”，视为已投递
-                if (button != null && buttonText.contains("继续聊") && jobIdForUpdate != null) {
-                    liepinService.markDelivered(jobIdForUpdate);
-                }
-                if (button != null) {
-                    log.debug("跳过岗位（按钮文本不匹配）: 【{}】的【{}·{}】岗位，按钮文本: '{}'", companyName, jobName, salary, buttonText);
-                } else {
-                    // 不再保存页面源码
-                }
-            }
-        }
-    }
-
-    // 从岗位卡片的 data 属性中提取 jobId（兼容 lastApiEntities 缺失场景）
-    private Long extractJobIdFromCard(Locator card) {
-        try {
-            // 新版页面：jobId 在"聊一聊"容器的 data-tlg-ext 里（%7B%22jobId%22%3A%22...）
-            Locator chatBox = card.locator("[data-tlg-elem-id='c_pc_search_job_listcard_chat_btn']");
-            if (chatBox.count() > 0) {
-                String chatExt = chatBox.first().getAttribute("data-tlg-ext");
-                if (chatExt != null && !chatExt.isEmpty()) {
-                    String decoded = java.net.URLDecoder.decode(chatExt, java.nio.charset.StandardCharsets.UTF_8);
-                    String id = new com.fasterxml.jackson.databind.ObjectMapper().readTree(decoded).path("jobId").asText(null);
-                    if (id != null && !id.isEmpty()) {
-                        return Long.parseLong(id);
-                    }
-                }
-            }
-        } catch (Exception ignore) {}
-        try {
-            String ext = card.getAttribute("data-tlg-ext");
-            if (ext != null && !ext.isEmpty()) {
-                try {
-                    String decoded = java.net.URLDecoder.decode(ext, java.nio.charset.StandardCharsets.UTF_8);
-                    com.fasterxml.jackson.databind.JsonNode node = new com.fasterxml.jackson.databind.ObjectMapper().readTree(decoded);
-                    String jobIdStr = node.path("jobId").asText(null);
-                    if (jobIdStr != null && !jobIdStr.isEmpty()) {
-                        return Long.parseLong(jobIdStr);
-                    }
-                } catch (Exception ignore) {
-                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\\\\"jobId\\\\\":\\\\\"(\\d+)\\\\\"").matcher(ext);
-                    if (m.find()) {
-                        return Long.parseLong(m.group(1));
-                    }
-                }
-            }
-            String scm = card.getAttribute("data-tlg-scm");
-            if (scm != null) {
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("jobId=(\\d+)").matcher(scm);
-                if (m.find()) {
-                    return Long.parseLong(m.group(1));
-                }
-            }
-        } catch (Exception ignore) {}
-        return null;
-    }
 }
